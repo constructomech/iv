@@ -49,6 +49,26 @@ grid:
   no_thumbnail: "No thumbnail"
   live_image: "Live Image"
 
+delete:
+  menu: "Delete…"
+  title: "Confirm deletion"
+  checking: "Checking Trash/Recycle Bin support for this location…"
+  trash_confirm: "Move this item to Trash/Recycle Bin?"
+  permanent_confirm: "Permanently delete this item?"
+  contents: "This includes the directory and all its contents."
+  permanent_warning: "Trash/Recycle Bin is not supported at this location. This deletion is permanent and cannot be undone."
+  trash_button: "Move to Trash"
+  permanent_button: "Permanently delete"
+  cancel: "Cancel"
+  close: "Close"
+  working: "Deleting…"
+  failed: "Deletion failed: %{error}"
+  target_changed: "The item changed since confirmation. Please try again."
+  protected_location: "Filesystem/volume roots and your home directory cannot be deleted."
+  trash_failed: "The item could not be moved to Trash. Nothing was permanently deleted."
+  trash_unknown: "Trash support could not be determined for this location."
+  worker_failed: "The deletion worker stopped unexpectedly."
+
 sort:
   label: "Sort: %{mode}"
   name: "Name"

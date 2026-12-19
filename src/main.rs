@@ -12,6 +12,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 mod app;
 mod decode;
+mod deletion;
 mod develop;
 mod enumerator;
 mod folder_tree;
@@ -86,8 +87,19 @@ enum AppMode {
     Image(Box<image_view::ImageView>),
 }
 
+enum DeleteState {
+    Checking(std::sync::mpsc::Receiver<Result<deletion::DeletePlan, String>>),
+    Confirm(deletion::DeletePlan),
+    Working {
+        path: PathBuf,
+        receiver: std::sync::mpsc::Receiver<Result<(), String>>,
+    },
+    Error(String),
+}
+
 /// The iv application.
 struct IvApp {
+    deletion: Option<DeleteState>,
     grid_view: grid_view::GridView,
     folder_tree: folder_tree::FolderTree,
     enum_handle: Option<enumerator::EnumHandle>,
@@ -103,6 +115,7 @@ impl IvApp {
         let grid = Self::new_grid(log_enabled);
         let folder_pane_open = !folder_has_direct_media(&path);
         Self {
+            deletion: None,
             grid_view: grid_view::GridView::new(grid),
             folder_tree: folder_tree::FolderTree::new(path.clone()),
             enum_handle: Some(enumerator::enumerate_folder(path.clone())),
@@ -128,6 +141,7 @@ impl IvApp {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         Self {
+            deletion: None,
             grid_view: grid_view::GridView::new(grid),
             folder_tree: folder_tree::FolderTree::new(current_folder.clone()),
             enum_handle: None,
@@ -149,6 +163,155 @@ impl IvApp {
             grid.enable_logging();
         }
         grid
+    }
+
+    fn request_delete(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if self.deletion.is_some() {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.deletion = Some(DeleteState::Checking(receiver));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = deletion::DeletePlan::prepare(path);
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_after_delete(&mut self, deleted: &Path) {
+        let mode = std::mem::replace(&mut self.mode, AppMode::Grid);
+        let mut folder = self.current_folder.clone();
+        if folder.starts_with(deleted) {
+            folder = deleted.parent().unwrap_or(&folder).to_path_buf();
+        }
+        while !folder.is_dir() {
+            let Some(parent) = folder.parent() else { break };
+            folder = parent.to_path_buf();
+        }
+        let root = self.folder_tree.root_path().to_path_buf();
+        self.folder_tree.re_root(if root.starts_with(deleted) {
+            folder.clone()
+        } else {
+            root
+        });
+        // Re-enumeration discards stale file lists and bumps the worker
+        // generation, so deleted tile indices can never receive old results.
+        self.current_folder = PathBuf::new();
+        self.open_folder(folder);
+        if let AppMode::Image(mut view) = mode
+            && view.remove_deleted(deleted)
+        {
+            self.mode = AppMode::Image(view);
+        }
+    }
+
+    fn poll_deletion(&mut self) {
+        let outcome = match &self.deletion {
+            Some(DeleteState::Checking(receiver)) => match receiver.try_recv() {
+                Ok(Ok(plan)) => Some(Ok(plan)),
+                Ok(Err(error)) => Some(Err(error)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(t!("delete.worker_failed").to_string()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
+            Some(DeleteState::Working { path, receiver }) => match receiver.try_recv() {
+                Ok(Ok(())) => {
+                    let path = path.clone();
+                    self.deletion = None;
+                    self.refresh_after_delete(&path);
+                    return;
+                }
+                Ok(Err(error)) => Some(Err(error)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(t!("delete.worker_failed").to_string()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
+            _ => None,
+        };
+        if let Some(outcome) = outcome {
+            self.deletion = Some(match outcome {
+                Ok(plan) => DeleteState::Confirm(plan),
+                Err(error) => {
+                    log::error!("Deletion error: {error}");
+                    DeleteState::Error(error)
+                }
+            });
+        }
+    }
+
+    fn show_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(state) = &self.deletion else { return };
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("iv_delete_confirmation")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading(t!("delete.title"));
+            match state {
+                DeleteState::Checking(_) => {
+                    ui.spinner();
+                    ui.label(t!("delete.checking"));
+                    cancel = ui.button(t!("delete.cancel")).clicked();
+                }
+                DeleteState::Confirm(plan) => {
+                    let permanent = plan.method == deletion::DeleteMethod::Permanent;
+                    ui.label(if permanent {
+                        t!("delete.permanent_confirm")
+                    } else {
+                        t!("delete.trash_confirm")
+                    });
+                    ui.label(plan.path.display().to_string());
+                    if plan.is_directory {
+                        ui.label(t!("delete.contents"));
+                    }
+                    if permanent {
+                        ui.label(
+                            egui::RichText::new(t!("delete.permanent_warning"))
+                                .color(egui::Color32::from_rgb(255, 80, 80))
+                                .strong(),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        cancel = ui.button(t!("delete.cancel")).clicked();
+                        confirm = ui
+                            .button(if permanent {
+                                t!("delete.permanent_button")
+                            } else {
+                                t!("delete.trash_button")
+                            })
+                            .clicked();
+                    });
+                }
+                DeleteState::Working { .. } => {
+                    ui.spinner();
+                    ui.label(t!("delete.working"));
+                }
+                DeleteState::Error(error) => {
+                    ui.label(
+                        egui::RichText::new(t!("delete.failed", error = error))
+                            .color(egui::Color32::from_rgb(255, 80, 80)),
+                    );
+                    cancel = ui.button(t!("delete.close")).clicked();
+                }
+            }
+        });
+        if (cancel || modal.should_close())
+            && !matches!(self.deletion, Some(DeleteState::Working { .. }))
+        {
+            self.deletion = None;
+        } else if confirm && let Some(DeleteState::Confirm(plan)) = self.deletion.take() {
+            let path = plan.original_path.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            self.deletion = Some(DeleteState::Working { path, receiver });
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(plan.execute());
+                ctx.request_repaint();
+            });
+        }
     }
 
     fn open_folder(&mut self, path: PathBuf) {
@@ -391,6 +554,7 @@ fn breadcrumb_segments(path: &Path) -> Vec<(String, PathBuf)> {
 
 impl eframe::App for IvApp {
     fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_deletion();
         self.poll_enumerator();
 
         if !self.enum_done {
@@ -403,17 +567,30 @@ impl eframe::App for IvApp {
                     .fill(eframe::egui::Color32::from_rgb(30, 30, 30))
                     .inner_margin(8.0),
             )
-            .show(ctx, |ui| match &mut self.mode {
-                AppMode::Grid => {
-                    self.show_grid_mode(ctx, ui);
-                }
-                AppMode::Image(view) => {
-                    let go_back = view.show(ctx, ui);
-                    if go_back {
-                        self.mode = AppMode::Grid;
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(self.deletion.is_none(), |ui| match &mut self.mode {
+                    AppMode::Grid => {
+                        self.show_grid_mode(ctx, ui);
                     }
-                }
+                    AppMode::Image(view) => {
+                        let go_back = view.show(ctx, ui);
+                        if go_back {
+                            self.mode = AppMode::Grid;
+                        }
+                    }
+                });
             });
+        let mut request = self
+            .folder_tree
+            .take_delete_request()
+            .or_else(|| self.grid_view.take_delete_request());
+        if let AppMode::Image(view) = &mut self.mode {
+            request = view.take_delete_request().or(request);
+        }
+        if let Some(path) = request {
+            self.request_delete(path, ctx);
+        }
+        self.show_delete_dialog(ctx);
     }
 }
 
@@ -441,6 +618,114 @@ fn folder_has_direct_media(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn confirmation_renders_permanent_warning_and_escape_cancels_without_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        fs::write(&path, b"photo").unwrap();
+        let mut app = IvApp::new_folder(dir.path().to_path_buf(), false);
+        app.deletion = Some(DeleteState::Confirm(
+            deletion::DeletePlan::prepare_with(path.clone(), |_| Ok(false)).unwrap(),
+        ));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show_delete_dialog(ctx));
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.show_delete_dialog(ctx));
+        let warning = t!("delete.permanent_warning");
+        assert!(output.shapes.iter().any(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape {
+                text.galley.job.text == warning
+                    && text
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .all(|section| section.format.color == egui::Color32::from_rgb(255, 80, 80))
+            } else {
+                false
+            }
+        }));
+        assert!(matches!(app.deletion, Some(DeleteState::Confirm(_))));
+        assert!(path.exists());
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.show_delete_dialog(ctx),
+        );
+        assert!(app.deletion.is_none());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn confirmed_deletion_refreshes_grid_without_stale_enumeration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        let keep = dir.path().join("keep.jpg");
+        fs::write(&path, b"photo").unwrap();
+        fs::write(&keep, b"keep").unwrap();
+        let mut app = IvApp::new_folder(dir.path().to_path_buf(), false);
+        app.deletion = Some(DeleteState::Confirm(
+            deletion::DeletePlan::prepare_with(path.clone(), |_| Ok(false)).unwrap(),
+        ));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show_delete_dialog(ctx));
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.show_delete_dialog(ctx));
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.job.text == t!("delete.permanent_button")
+                {
+                    Some(text.pos + text.galley.size() * 0.5)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(path.exists());
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(button),
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.show_delete_dialog(ctx),
+        );
+        assert!(matches!(app.deletion, Some(DeleteState::Working { .. })));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.deletion.is_some() || !app.enum_done {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll_deletion();
+            app.poll_enumerator();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!path.exists());
+        assert!(keep.exists());
+        assert!(app.grid_view.grid().find_tile_by_path(&path).is_none());
+        assert!(app.grid_view.grid().find_tile_by_path(&keep).is_some());
+    }
 
     fn make_test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("iv_main_test_{name}_{}", std::process::id()));

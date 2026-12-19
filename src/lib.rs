@@ -5,6 +5,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 mod app;
 mod decode;
+mod deletion;
 mod develop;
 mod enumerator;
 pub mod grid;

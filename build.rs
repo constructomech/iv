@@ -1,4 +1,5 @@
 fn main() {
+    build_trash();
     println!("cargo:rerun-if-changed=src/libraw_wrapper.c");
     println!("cargo:rerun-if-changed=src/ffmpeg_wrapper.c");
     println!("cargo:rerun-if-changed=src/heif_wrapper.c");
@@ -43,6 +44,31 @@ fn main() {
     heif_cc.file("src/heif_wrapper.c");
     heif_cc.include(ffmpeg_root.join("include"));
     heif_cc.compile("iv_heif");
+}
+
+fn build_trash() {
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => {
+            println!("cargo:rerun-if-changed=src/trash_macos.m");
+            cc::Build::new()
+                .file("src/trash_macos.m")
+                .flag("-fobjc-arc")
+                .compile("iv_trash");
+            println!("cargo:rustc-link-lib=framework=Foundation");
+        }
+        Ok("windows") => {
+            println!("cargo:rerun-if-changed=src/trash_windows.cpp");
+            cc::Build::new()
+                .cpp(true)
+                .file("src/trash_windows.cpp")
+                .flag("/std:c++17")
+                .compile("iv_trash");
+            for library in ["shell32", "ole32", "uuid", "advapi32"] {
+                println!("cargo:rustc-link-lib={library}");
+            }
+        }
+        _ => {}
+    }
 }
 
 fn build_unix() {
