@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux build and tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          components: rustfmt
+      - name: Install native libraries and GIO
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libraw-dev libheif-dev \
+            libheif-plugin-aomenc libheif-plugin-aomdec \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libglib2.0-bin \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev libgtk-3-dev
+          pkg-config --atleast-version=61 libavcodec
+          mkdir -p "$RUNNER_TEMP/iv-test-data"
+          echo "XDG_DATA_HOME=$RUNNER_TEMP/iv-test-data" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+          key: linux-rust-1.94-${{ hashFiles('Cargo.lock', 'build.rs', 'src/*wrapper*', 'src/trash_*') }}
+          restore-keys: linux-rust-1.94-
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Build application
+        run: cargo build --locked --bin iv
+      - name: Check UI localization
+        run: cargo run --locked --bin iv-lint-i18n
+      - name: Run test suite
+        run: cargo test --locked
+      - name: Verify actual Trash operations with disposable fixtures
+        run: cargo test --locked --bin iv native_trash -- --ignored --test-threads=1
+
+  windows:
+    name: Windows build and tests
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      VCPKG_DISABLE_METRICS: "1"
+      VCPKG_DEFAULT_TRIPLET: x64-windows
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          components: rustfmt
+      - name: Set up pinned native dependency toolchain
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/microsoft/vcpkg.git target/vcpkg
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg clone failed" }
+          git -C target/vcpkg checkout 23dc124705fcac41cf35c33dd9541f5094a9c19f
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg checkout failed" }
+          & ./target/vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
+      - uses: actions/cache/restore@v4
+        id: native-cache
+        with:
+          path: |
+            target/vcpkg/installed
+            target/vcpkg/downloads
+          key: windows-native-2026.01.16-${{ hashFiles('vcpkg-overlay/**', 'Cargo.toml') }}
+      - name: Install native libraries
+        run: |
+          & ./target/vcpkg/vcpkg.exe install libraw:x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { throw "LibRaw installation failed" }
+          & ./target/vcpkg/vcpkg.exe install --overlay-ports=vcpkg-overlay `
+            'libheif[core,ffmpeg-decoder,aom]:x64-windows' `
+            'ffmpeg[core,avcodec,avformat,swscale]:x64-windows'
+          if ($LASTEXITCODE -ne 0) { throw "libheif/FFmpeg installation failed" }
+          Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE\target\vcpkg\installed\x64-windows\bin"
+      - uses: actions/cache/save@v4
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/vcpkg/installed
+            target/vcpkg/downloads
+          key: windows-native-2026.01.16-${{ hashFiles('vcpkg-overlay/**', 'Cargo.toml') }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+          key: windows-rust-1.94-${{ hashFiles('Cargo.lock', 'build.rs', 'src/*wrapper*', 'src/trash_*') }}
+          restore-keys: windows-rust-1.94-
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Build application
+        run: cargo build --locked --bin iv
+      - name: Check UI localization
+        run: cargo run --locked --bin iv-lint-i18n
+      - name: Run test suite
+        run: cargo test --locked
+      - name: Create disposable network share
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP "iv-network-fixtures"
+          New-Item -ItemType Directory -Path $directory -Force
+          $share = "iv-delete-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          New-SmbShare -Name $share -Path $directory -FullAccess $account -ErrorAction Stop
+          Add-Content $env:GITHUB_ENV "IV_TEST_NETWORK_DIR=\\localhost\$share"
+          Add-Content $env:GITHUB_ENV "IV_TEST_NETWORK_SHARE=$share"
+      - name: Verify actual Recycle Bin and network operations with disposable fixtures
+        run: cargo test --locked --bin iv native_trash -- --ignored --test-threads=1
+      - name: Remove disposable network share
+        if: always() && env.IV_TEST_NETWORK_SHARE != ''
+        run: Remove-SmbShare -Name $env:IV_TEST_NETWORK_SHARE -Force -ErrorAction Stop

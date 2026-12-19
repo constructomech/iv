@@ -8,6 +8,7 @@ const SCAN_MESSAGES_PER_FRAME: usize = 128;
 
 /// Lazy, in-memory folder tree for browsing the filesystem without a catalog.
 pub struct FolderTree {
+    delete_request: Option<PathBuf>,
     root: FolderNode,
     selected: PathBuf,
     filter: String,
@@ -49,6 +50,7 @@ impl FolderTree {
         let mut root = FolderNode::new(root);
         root.expanded = true;
         Self {
+            delete_request: None,
             root,
             selected,
             filter: String::new(),
@@ -58,6 +60,10 @@ impl FolderTree {
 
     pub fn set_selected(&mut self, path: PathBuf) {
         self.selected = path;
+    }
+
+    pub fn take_delete_request(&mut self) -> Option<PathBuf> {
+        self.delete_request.take()
     }
 
     /// Returns the path the tree is currently rooted at.
@@ -80,6 +86,7 @@ impl FolderTree {
         self.selected = new_root;
         self.filter.clear();
         self.recursive_scan = RecursiveScanState::Idle;
+        self.delete_request = None;
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
@@ -110,6 +117,7 @@ impl FolderTree {
                     filter.as_deref(),
                     true,
                     &mut selected,
+                    &mut self.delete_request,
                 );
             });
         if let Some(path) = &selected {
@@ -179,13 +187,22 @@ impl FolderTree {
         filter: Option<&str>,
         force_visible: bool,
         selected: &mut Option<PathBuf>,
+        delete_request: &mut Option<PathBuf>,
     ) {
         if !force_visible && !node.is_visible_for_filter(filter) {
             return;
         }
 
         if node.is_leaf() {
-            if Self::folder_row(ui, node, selected_path, Self::disclosure_gutter(ui)).clicked() {
+            if Self::folder_row(
+                ui,
+                node,
+                selected_path,
+                Self::disclosure_gutter(ui),
+                delete_request,
+            )
+            .clicked()
+            {
                 *selected = Some(node.path.clone());
             }
             return;
@@ -200,7 +217,7 @@ impl FolderTree {
             node.expanded,
         )
         .show_header(ui, |ui| {
-            let response = Self::folder_row(ui, node, selected_path, 0.0);
+            let response = Self::folder_row(ui, node, selected_path, 0.0, delete_request);
             row_clicked = response.clicked();
             response
         });
@@ -230,7 +247,15 @@ impl FolderTree {
             }
             FolderLoadState::Loaded(children) => {
                 for child in children {
-                    Self::show_node(ui, child, selected_path, filter, false, selected);
+                    Self::show_node(
+                        ui,
+                        child,
+                        selected_path,
+                        filter,
+                        false,
+                        selected,
+                        delete_request,
+                    );
                 }
             }
             FolderLoadState::Error(error) => {
@@ -248,12 +273,23 @@ impl FolderTree {
         node: &FolderNode,
         selected_path: &Path,
         leading_space: f32,
+        delete_request: &mut Option<PathBuf>,
     ) -> egui::Response {
         let is_selected = same_path(&node.path, selected_path);
         let height = 22.0;
         let width = ui.available_width().max(80.0);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        if response.clicked() || response.secondary_clicked() {
+            response.request_focus();
+        }
+        crate::deletion::context_menu(&response, delete_request, &node.path);
+        if (response.has_focus()
+            || (response.hovered() && ui.memory(|memory| memory.focused().is_none())))
+            && crate::deletion::delete_pressed(ui, response.has_focus())
+        {
+            *delete_request = Some(node.path.clone());
+        }
 
         let bg = if is_selected {
             egui::Color32::from_rgb(54, 86, 116)

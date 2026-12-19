@@ -239,6 +239,7 @@ struct TileTiming {
 
 /// Visual rendering of a Grid + thumbnail loading pipeline.
 pub struct GridView {
+    delete_request: Option<PathBuf>,
     grid: Grid,
     debug: bool,
     /// Current tile size for the slider (pixels, square).
@@ -438,6 +439,7 @@ impl GridView {
         }
 
         Self {
+            delete_request: None,
             tile_size: grid.config().tile_width,
             grid,
             debug: debug_mode(),
@@ -474,6 +476,10 @@ impl GridView {
         &self.grid
     }
 
+    pub fn take_delete_request(&mut self) -> Option<PathBuf> {
+        self.delete_request.take()
+    }
+
     /// Access the underlying grid mutably.
     pub fn grid_mut(&mut self) -> &mut Grid {
         &mut self.grid
@@ -497,6 +503,7 @@ impl GridView {
         self.painted_once.clear();
         self.cached_data.clear();
         self.last_scroll_y = 0.0;
+        self.delete_request = None;
         self.grid.record_event(GridEventKind::GenerationBump {
             generation: new_generation,
         });
@@ -1155,7 +1162,11 @@ impl GridView {
         let deadline =
             frame_start + std::time::Duration::from_secs_f64(FRAME_WORK_BUDGET_MS / 1000.0);
 
-        let keyboard_scroll_y = self.handle_keyboard_navigation(ctx);
+        let keyboard_scroll_y = if ui.is_enabled() {
+            self.handle_keyboard_navigation(ctx)
+        } else {
+            None
+        };
         let poll_start = std::time::Instant::now();
         let results_processed = self.poll_results(ctx, &deadline);
         if results_processed > 0 {
@@ -1280,6 +1291,18 @@ impl GridView {
                         );
                         if response.clicked() {
                             clicked = Some(pos);
+                        }
+                        if response.secondary_clicked() {
+                            response.request_focus();
+                        }
+                        let path = self.grid.tile_path(idx);
+                        crate::deletion::context_menu(&response, &mut self.delete_request, path);
+                        if (response.has_focus()
+                            || (response.hovered()
+                                && ui.memory(|memory| memory.focused().is_none())))
+                            && crate::deletion::delete_pressed(ui, response.has_focus())
+                        {
+                            self.delete_request = Some(path.to_path_buf());
                         }
                         if self.grid.logging_enabled()
                             && has_texture

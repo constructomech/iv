@@ -142,6 +142,33 @@ cargo test --test image_loading
 Tests generate synthetic images at runtime — no test fixtures need to be checked in.
 Temp files are cleaned up automatically.
 
+### Continuous integration
+
+GitHub Actions runs formatting, UI localization checks, the application build,
+and the complete test suite on Ubuntu 26.04 and Windows Server 2022 for every
+pull request and push to `main`. Windows native dependencies use the pinned
+vcpkg revision from `Cargo.toml`; Linux installs system libraries with FFmpeg 7+
+and GIO.
+
+CI additionally runs ignored `native_trash` tests on disposable fixtures:
+files and nonempty directories must be recoverable from Trash/Recycle Bin,
+not merely absent from their source location. Windows also creates a temporary
+SMB share to verify unsupported-location preflight and that a failed recycle
+operation never permanently deletes the file. The existing headless egui tests
+cover the red warning, cancellation, explicit confirmation, shortcuts, and
+post-delete navigation/refresh.
+
+To run the destructive native checks on an **ephemeral test machine**:
+
+```bash
+cargo test --locked --bin iv native_trash -- --ignored --test-threads=1
+```
+
+On Linux, set `XDG_DATA_HOME` to an isolated directory on the same filesystem
+as the fixtures. Windows additionally requires `IV_TEST_NETWORK_DIR` to name a
+disposable SMB share. These tests restore their own recycled fixtures; they
+never empty the system Trash/Recycle Bin.
+
 ## Benchmarking
 
 ```bash
@@ -170,6 +197,23 @@ iv path/to/photos/
 ```
 
 ## Development
+
+### Deleting photos and folders
+
+Right-click a photo, video, or folder and choose **Delete…**, or press **Delete**
+(**Backspace** on macOS). In the grid and folder tree the key applies to the
+hovered/focused item; in the image viewer it applies to the current photo.
+**Escape** returns from the image viewer.
+
+iv checks the location before offering confirmation. Supported locations use
+the system Trash/Recycle Bin; unsupported locations require confirmation with
+a red permanent-deletion warning. Folder deletion includes all its contents.
+An indeterminate support check blocks deletion and displays the error.
+Trash operations that subsequently fail never fall back to permanent deletion.
+Drive availability, permissions, and Recycle Bin size/settings can change or
+cause an operation to fail despite a successful location check.
+
+On Linux, deletion requires the `gio` utility (typically `libglib2.0-bin`).
 
 ### VS Code Setup
 

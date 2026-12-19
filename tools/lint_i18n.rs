@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 const UI_FILES: &[&str] = &[
+    "src/deletion.rs",
     "src/folder_tree.rs",
     "src/grid_view.rs",
     "src/image_view.rs",

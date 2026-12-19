@@ -27,6 +27,21 @@ extraction pipeline.
 - **egui**: Immediate-mode GUI. GridView uses `ScrollArea` with manual row
   layout — only visible rows ± 2 buffer rows are rendered.
 
+### Confirmed deletion
+
+Grid tiles, folder rows, and the image viewer emit a path-based delete request
+to `IvApp`. Location checks and filesystem operations run on dedicated
+short-lived background threads, not thumbnail workers. A modal freezes
+navigation while the checked path and deletion method await confirmation.
+Native Trash/Recycle Bin operations never fall back to permanent deletion;
+unsupported locations display a red warning before permanent deletion.
+
+After success, the folder is re-enumerated using `GridView::replace_grid`,
+which bumps the existing generation counter and clears per-tile caches.
+This avoids shifting indices under in-flight thumbnail/date work. The folder
+tree is rebuilt to discard stale scans, and image navigation removes deleted
+paths, continuing with a neighboring photo or returning to the grid.
+
 ## Grid Data Structure
 
 The Grid uses a **struct-of-vectors** layout for cache efficiency:

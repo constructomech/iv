@@ -91,6 +91,7 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
 
 /// Full-resolution image viewer with zoom, pan, and navigation.
 pub struct ImageView {
+    delete_request: Option<PathBuf>,
     /// All image paths in the folder (for left/right navigation).
     paths: Vec<PathBuf>,
     /// Optional paired Live Photo movie for each image path.
@@ -134,6 +135,7 @@ pub struct ImageView {
 impl ImageView {
     pub fn new(paths: Vec<PathBuf>, live_videos: Vec<Option<PathBuf>>, start_index: usize) -> Self {
         let mut view = Self {
+            delete_request: None,
             paths,
             live_videos,
             current: start_index,
@@ -156,6 +158,42 @@ impl ImageView {
         };
         view.start_loading(start_index, true, true);
         view
+    }
+
+    pub fn take_delete_request(&mut self) -> Option<PathBuf> {
+        self.delete_request.take()
+    }
+
+    /// Keep navigation aligned after deleting a file or an ancestor folder.
+    pub fn remove_deleted(&mut self, deleted: &std::path::Path) -> bool {
+        let current_path = self.paths.get(self.current).cloned();
+        let mut kept_paths = Vec::new();
+        let mut kept_videos = Vec::new();
+        for (index, path) in self.paths.iter().enumerate() {
+            if !path.starts_with(deleted) {
+                kept_paths.push(path.clone());
+                kept_videos.push(
+                    self.live_videos
+                        .get(index)
+                        .cloned()
+                        .flatten()
+                        .filter(|video| !video.starts_with(deleted)),
+                );
+            }
+        }
+        if kept_paths.is_empty() {
+            return false;
+        }
+        let index = current_path
+            .and_then(|path| kept_paths.iter().position(|p| *p == path))
+            .unwrap_or(self.current.min(kept_paths.len() - 1));
+        self.paths = kept_paths;
+        self.live_videos = kept_videos;
+        self.current = index;
+        self.texture = None;
+        self.error = None;
+        self.start_loading(index, true, true);
+        true
     }
 
     /// Start loading an image on a background thread.
@@ -397,30 +435,39 @@ impl ImageView {
         let mut nav_to: Option<usize> = None;
         let mut do_reset = false;
         let path_count = self.paths.len();
+        let image_area_id = ui.make_persistent_id("iv_image_area");
+        let image_has_focus = ui.memory(|memory| memory.focused() == Some(image_area_id));
 
-        ctx.input(|input| {
-            if input.key_pressed(egui::Key::Escape) || input.key_pressed(egui::Key::Backspace) {
-                go_back = true;
-            }
-            if input.key_pressed(egui::Key::ArrowLeft) && self.current > 0 {
-                nav_to = Some(self.current - 1);
-            }
-            if input.key_pressed(egui::Key::ArrowRight) && self.current + 1 < path_count {
-                nav_to = Some(self.current + 1);
-            }
-            if input.key_pressed(egui::Key::F) {
-                do_reset = true;
-            }
-            if input.key_pressed(egui::Key::I) {
-                self.toggle_info_pane();
-            }
-            if input.key_pressed(egui::Key::Home) {
-                nav_to = Some(0);
-            }
-            if input.key_pressed(egui::Key::End) {
-                nav_to = Some(path_count.saturating_sub(1));
-            }
-        });
+        if crate::deletion::delete_pressed(ui, image_has_focus) {
+            self.delete_request = self.paths.get(self.current).cloned();
+        }
+        if ui.is_enabled() && (!ctx.wants_keyboard_input() || image_has_focus) {
+            ctx.input(|input| {
+                if input.key_pressed(egui::Key::Escape)
+                    || (!cfg!(target_os = "macos") && input.key_pressed(egui::Key::Backspace))
+                {
+                    go_back = true;
+                }
+                if input.key_pressed(egui::Key::ArrowLeft) && self.current > 0 {
+                    nav_to = Some(self.current - 1);
+                }
+                if input.key_pressed(egui::Key::ArrowRight) && self.current + 1 < path_count {
+                    nav_to = Some(self.current + 1);
+                }
+                if input.key_pressed(egui::Key::F) {
+                    do_reset = true;
+                }
+                if input.key_pressed(egui::Key::I) {
+                    self.toggle_info_pane();
+                }
+                if input.key_pressed(egui::Key::Home) {
+                    nav_to = Some(0);
+                }
+                if input.key_pressed(egui::Key::End) {
+                    nav_to = Some(path_count.saturating_sub(1));
+                }
+            });
+        }
 
         if go_back {
             return true;
@@ -485,7 +532,14 @@ impl ImageView {
 
         // Image display area
         let image_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-        let response = ui.allocate_rect(image_rect, egui::Sense::click_and_drag());
+        ui.allocate_rect(image_rect, egui::Sense::hover());
+        let response = ui.interact(image_rect, image_area_id, egui::Sense::click_and_drag());
+        if response.clicked() {
+            response.request_focus();
+        }
+        if let Some(path) = self.paths.get(self.current) {
+            crate::deletion::context_menu(&response, &mut self.delete_request, path);
+        }
         let available = response.rect.size();
         self.last_viewport = available;
 
@@ -864,5 +918,72 @@ impl ImageView {
                     .size(12.0),
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deletion_keeps_neighbor_navigation_and_live_videos_aligned() {
+        for (current, deleted, expected) in [(1, 0, 0), (1, 1, 1), (2, 2, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths: Vec<_> = (0..3)
+                .map(|i| dir.path().join(format!("{i}.png")))
+                .collect();
+            for path in &paths {
+                image::RgbaImage::new(1, 1).save(path).unwrap();
+            }
+            let videos: Vec<_> = (0..3)
+                .map(|i| Some(dir.path().join(format!("{i}.mov"))))
+                .collect();
+            let mut view = ImageView::new(paths.clone(), videos.clone(), current);
+            assert!(view.remove_deleted(&paths[deleted]));
+            assert_eq!(view.paths.len(), 2);
+            assert_eq!(view.current, expected);
+            assert!(!view.paths.contains(&paths[deleted]));
+            for (path, video) in view.paths.iter().zip(&view.live_videos) {
+                assert_eq!(video.as_ref().unwrap().file_stem(), path.file_stem());
+            }
+            assert!(!view.remove_deleted(dir.path()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn backspace_requests_current_photo_deletion_instead_of_leaving_image_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.png");
+        image::RgbaImage::new(1, 1).save(&path).unwrap();
+        let mut view = ImageView::new(vec![path.clone()], vec![None], 0);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                view.show(ctx, ui);
+                let id = ui.make_persistent_id("iv_image_area");
+                ui.memory_mut(|memory| memory.request_focus(id));
+            });
+        });
+        assert!(ctx.wants_keyboard_input());
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(!view.show(ctx, ui));
+                });
+            },
+        );
+        assert_eq!(view.take_delete_request(), Some(path.clone()));
+        assert!(path.exists());
     }
 }
