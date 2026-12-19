@@ -355,6 +355,8 @@ mod tests {
             let plan = DeletePlan::prepare(path.clone()).unwrap();
             assert_eq!(plan.method, DeleteMethod::Trash);
             assert!(path.exists(), "preflight must not delete the fixture");
+            #[cfg(windows)]
+            let restore_path = plan.path.clone();
             plan.execute().unwrap();
             assert!(
                 !path.exists(),
@@ -388,7 +390,7 @@ mod tests {
                     .args(["-NoProfile", "-NonInteractive", "-File"])
                     .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/restore_recycle.ps1"))
                     .arg("-OriginalPath")
-                    .arg(&path)
+                    .arg(&restore_path)
                     .status()
                     .unwrap();
                 assert!(

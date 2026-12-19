@@ -3,6 +3,13 @@
 param([Parameter(Mandatory)][string]$OriginalPath)
 
 $ErrorActionPreference = "Stop"
+# Rust canonicalization expands 8.3 aliases and adds an extended prefix.
+# Explorer's Recycle Bin properties use the ordinary long path.
+if ($OriginalPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+    $OriginalPath = '\\' + $OriginalPath.Substring(8)
+} elseif ($OriginalPath.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+    $OriginalPath = $OriginalPath.Substring(4)
+}
 $parent = [System.IO.Path]::GetDirectoryName($OriginalPath)
 $name = [System.IO.Path]::GetFileName($OriginalPath)
 $stem = [System.IO.Path]::GetFileNameWithoutExtension($OriginalPath)
