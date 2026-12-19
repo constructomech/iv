@@ -336,7 +336,14 @@ mod tests {
             .unwrap();
         let unique = dir.path().file_name().unwrap().to_string_lossy();
         for directory in [false, true] {
-            let name = format!("{unique}-{}", if directory { "album" } else { "photo.jpg" });
+            let name = format!(
+                "{unique}-{}",
+                if directory {
+                    "album"
+                } else {
+                    "photo with spaces-\u{e9}.jpg"
+                }
+            );
             let path = dir.path().join(&name);
             let content = if directory {
                 std::fs::create_dir(&path).unwrap();
@@ -437,6 +444,23 @@ mod tests {
         plan.execute().unwrap();
         assert!(std::fs::symlink_metadata(&link).is_err());
         assert_eq!(std::fs::read(photo).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_recycle_rejects_path_normalization_that_changes_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let original = parent.join("photo.jpg ");
+        let decoy = parent.join("photo.jpg");
+        std::fs::write(&original, b"original with trailing space").unwrap();
+        std::fs::write(&decoy, b"keep ordinary name").unwrap();
+        assert!(platform::trash(&original).is_err());
+        assert_eq!(
+            std::fs::read(original).unwrap(),
+            b"original with trailing space"
+        );
+        assert_eq!(std::fs::read(decoy).unwrap(), b"keep ordinary name");
     }
 
     #[test]

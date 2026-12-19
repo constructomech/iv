@@ -20,6 +20,36 @@ static int failure(HRESULT hr, unsigned char *buffer, size_t capacity) {
     return -1;
 }
 
+static HRESULT shell_path(const std::wstring &original, std::wstring &result) {
+    result = original;
+    if (original.rfind(L"\\\\?\\UNC\\", 0) == 0)
+        result = L"\\\\" + original.substr(8);
+    else if (original.rfind(L"\\\\?\\", 0) == 0)
+        result = original.substr(4);
+
+    // The Shell expects ordinary paths. Verify that removing the extended
+    // prefix cannot redirect deletion (for example, by trimming a final dot).
+    BY_HANDLE_FILE_INFORMATION identities[2] = {};
+    const std::wstring *paths[] = {&original, &result};
+    for (size_t i = 0; i < 2; ++i) {
+        HANDLE file = CreateFileW(paths[i]->c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                  nullptr);
+        if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+        BOOL success = GetFileInformationByHandle(file, &identities[i]);
+        DWORD error = success ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(file);
+        if (!success) return HRESULT_FROM_WIN32(error);
+    }
+    if (identities[0].dwVolumeSerialNumber != identities[1].dwVolumeSerialNumber ||
+        identities[0].nFileIndexHigh != identities[1].nFileIndexHigh ||
+        identities[0].nFileIndexLow != identities[1].nFileIndexLow)
+        return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+    return S_OK;
+}
+
 extern "C" int iv_can_trash(const unsigned char *bytes, size_t length,
                            unsigned char *buffer, size_t capacity) {
     auto path = target_path(bytes, length);
@@ -63,12 +93,14 @@ extern "C" int iv_can_trash(const unsigned char *bytes, size_t length,
 
 extern "C" int iv_trash(const unsigned char *bytes, size_t length,
                        unsigned char *buffer, size_t capacity) {
+    std::wstring path;
+    HRESULT hr = shell_path(target_path(bytes, length), path);
+    if (FAILED(hr)) return failure(hr, buffer, capacity);
     HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(initialized)) return failure(initialized, buffer, capacity);
-    auto path = target_path(bytes, length);
     IShellItem *item = nullptr, *parent = nullptr, *bin = nullptr, *recycled = nullptr;
     ITransferSource *source = nullptr;
-    HRESULT hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
+    hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
     if (SUCCEEDED(hr)) hr = item->GetParent(&parent);
     if (SUCCEEDED(hr)) hr = parent->BindToHandler(nullptr, BHID_Transfer, IID_PPV_ARGS(&source));
     if (SUCCEEDED(hr)) hr = SHGetKnownFolderItem(FOLDERID_RecycleBinFolder,
